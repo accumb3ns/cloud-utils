@@ -36,3 +36,7 @@ Requires Python 3.9 or later, with no other dependencies.
 git clone https://github.com/accumb3ns/cloud-utils.git
 sudo ln -s "$PWD/cloud-utils/sns-pretty" /usr/local/bin/sns-pretty
 ```
+
+## License
+
+[MIT](LICENSE)
