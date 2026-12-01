@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Pretty-print AWS security events: EventBridge events (e.g. SNS alert emails),
+CloudTrail records, and `aws cloudtrail lookup-events` output.
+
+Usage:
+  sns-pretty              # reads the clipboard when stdin is a terminal
+  sns-pretty < mail.txt   # or pipe in an email body, event JSON, or CLI output
+  aws cloudtrail lookup-events ... | sns-pretty
+  sns-pretty -f           # also dump the full event as indented JSON
+
+Input does not have to be pure JSON: SNS appends an unsubscribe footer to
+emails and mail clients may wrap long lines. Every JSON object in the text is
+found, so a whole email (or several pasted together) works. Times print in the
+local time zone (set TZ to override) with UTC alongside.
+"""
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+# C0/C1 control characters. Event fields such as userAgent and GuardDuty
+# descriptions can be set by whoever made the call; JSON-decoding turns
+# "\u001b" into a real ESC, which a terminal would act on.
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def out(line=""):
+    print(CTRL.sub(lambda m: f"\\x{ord(m.group()):02x}", str(line)))
+
+
+CLIPBOARD = [  # first one that works wins
+    ["powershell.exe", "-NoProfile", "-Command", "Get-Clipboard -Raw"],  # WSL
+    ["pbpaste"],                                                        # macOS
+    ["wl-paste", "--no-newline"],                                       # Wayland
+    ["xclip", "-selection", "clipboard", "-o"],                         # X11
+    ["xsel", "--clipboard", "--output"],                                # X11
+]
+
+
+def read_input():
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    for cmd in CLIPBOARD:
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    sys.exit("No input: pipe the text in, or copy it to the clipboard.")
+
+
+def expand(obj):
+    """Normalise to EventBridge-shaped events.
+
+    Handles `lookup-events` output ({"Events": [{"CloudTrailEvent": "<json>"}]}),
+    CloudTrail log files ({"Records": [...]}) and bare CloudTrail records.
+    """
+    if isinstance(obj.get("Events"), list):
+        for e in obj["Events"]:
+            rec = e.get("CloudTrailEvent")
+            if isinstance(rec, str):
+                rec = json.loads(rec)
+            if isinstance(rec, dict):
+                yield from expand(rec)
+    elif isinstance(obj.get("Records"), list):
+        for rec in obj["Records"]:
+            if isinstance(rec, dict):
+                yield from expand(rec)
+    elif "eventName" in obj and "detail" not in obj:
+        dtype = ("AWS Console Sign In via CloudTrail"
+                 if obj.get("eventType") == "AwsConsoleSignIn"
+                 else "AWS API Call via CloudTrail")
+        yield {"detail-type": dtype, "time": obj.get("eventTime"), "detail": obj}
+    else:
+        yield obj
+
+
+def find_events(text):
+    """Yield every top-level JSON object in text, tolerating junk around them."""
+    text = text.replace("\r", "")
+    dec = json.JSONDecoder()
+    i = 0
+    while (i := text.find("{", i)) != -1:
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except json.JSONDecodeError:
+            # Mail clients may hard-wrap long lines inside strings; retry with
+            # newlines removed from the rest of the text.
+            try:
+                obj, _ = dec.raw_decode(text[i:].replace("\n", ""))
+            except json.JSONDecodeError:
+                i += 1
+                continue
+            yield obj
+            return
+        if isinstance(obj, dict):
+            yield obj
+        i = end
+
+
+def when(ts):
+    if not ts:
+        return "?"
+    t = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+    local = t.astimezone()
+    return (f"{local:%Y-%m-%d} {local:%I:%M:%S %p}".replace(" 0", " ", 1)
+            + f" {local.tzname()} ({t:%H:%M:%S} UTC)")
+
+
+def who(ui):
+    if not ui:
+        return "?"
+    t = ui.get("type")
+    if t == "AssumedRole":
+        # arn:aws:sts::ACCT:assumed-role/ROLE/SESSION -> ROLE/SESSION
+        return "role " + ui.get("arn", "").split("assumed-role/", 1)[-1]
+    if t == "IAMUser":
+        return "user " + ui.get("userName", ui.get("arn", "?"))
+    if t == "Root":
+        return "ROOT"
+    if t == "AWSService":
+        return "service " + ui.get("invokedBy", "?")
+    return f"{t} {ui.get('arn', '')}".strip()
+
+
+def block(label, value):
+    if value in (None, {}, []):
+        return
+    body = json.dumps(value, indent=2, sort_keys=True)
+    out(f"  {label}:")
+    for line in body.splitlines():
+        out("    " + line)
+
+
+def show(ev, full):
+    d = ev.get("detail", {}) or {}
+    dtype = ev.get("detail-type", "?")
+    out("=" * 72)
+
+    if dtype == "GuardDuty Finding":
+        out(f"GuardDuty  sev {d.get('severity')}  {d.get('type')}")
+        out(f"  when:    {when(d.get('updatedAt') or ev.get('time'))}")
+        out(f"  title:   {d.get('title')}")
+        out(f"  detail:  {d.get('description')}")
+        block("resource", d.get("resource"))
+    elif "eventName" in d:  # CloudTrail-based (API call, console sign-in)
+        err = d.get("errorCode")
+        status = f"FAILED {err}: {d.get('errorMessage', '')}" if err else "ok"
+        if dtype == "AWS Console Sign In via CloudTrail":
+            status = (d.get("responseElements") or {}).get("ConsoleLogin", status)
+        out(f"{d.get('eventName')}  ({d.get('eventSource', '').split('.')[0]})  {status}")
+        out(f"  when:    {when(d.get('eventTime') or ev.get('time'))}")
+        out(f"  who:     {who(d.get('userIdentity'))}")
+        out(f"  from:    {d.get('sourceIPAddress')}  [{(d.get('userAgent') or '')[:60]}]")
+        mfa = (d.get("additionalEventData") or {}).get("MFAUsed")
+        if mfa:
+            out(f"  MFA:     {mfa}")
+        block("request", d.get("requestParameters"))
+        if dtype != "AWS Console Sign In via CloudTrail":
+            block("response", d.get("responseElements"))
+    else:
+        out(f"{dtype}  ({ev.get('source')})  {when(ev.get('time'))}")
+        full = True
+
+    if full:
+        block("full event", ev)
+
+
+def main():
+    full = any(a in ("-f", "--full") for a in sys.argv[1:])
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__.strip())
+        return
+    events = [e for o in find_events(read_input()) for e in expand(o)]
+    if not events:
+        sys.exit("No JSON event found in input.")
+    for ev in events:
+        show(ev, full)
+
+
+if __name__ == "__main__":
+    main()
